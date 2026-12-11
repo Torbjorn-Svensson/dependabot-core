@@ -123,6 +123,7 @@ module Dependabot
         end
 
         # rubocop:disable Metrics/AbcSize
+        # rubocop:disable Metrics/CyclomaticComplexity
         # rubocop:disable Metrics/PerceivedComplexity
         # rubocop:disable Metrics/MethodLength
         sig do
@@ -178,6 +179,11 @@ module Dependabot
           updated_deps = checker.updated_dependencies(
             requirements_to_unlock: requirements_to_unlock
           )
+          had_updates = updated_deps.any?
+          updated_deps = reject_ignored_locked_line_updates(
+            job: job, dependency: lead_dependency, updated_deps: updated_deps
+          )
+          return close_pull_request(reason: :up_to_date) if had_updates && updated_deps.empty?
 
           dependency_change = Dependabot::DependencyChangeBuilder.create_from(
             job: job,
@@ -216,6 +222,7 @@ module Dependabot
           close_pull_request(reason: :update_no_longer_possible)
         end
         # rubocop:enable Metrics/AbcSize
+        # rubocop:enable Metrics/CyclomaticComplexity
         # rubocop:enable Metrics/PerceivedComplexity
         # rubocop:enable Metrics/MethodLength
 

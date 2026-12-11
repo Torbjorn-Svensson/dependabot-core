@@ -4,6 +4,7 @@
 require "spec_helper"
 require "support/dummy_pkg_helpers"
 require "support/dependency_file_helpers"
+require "support/multiple_locked_versions_context"
 
 require "dependabot/dependency_change"
 require "dependabot/dependency_snapshot"
@@ -491,6 +492,57 @@ RSpec.describe Dependabot::Updater::Operations::RefreshVersionUpdatePullRequest 
           :check_and_update_pull_request, [dependency]
         )
       end
+    end
+  end
+
+  describe "#check_and_update_pull_request with a Cargo dependency locked at multiple versions" do
+    include_context "with a Cargo dependency locked at multiple versions"
+
+    before do
+      allow(job).to receive(:dependencies).and_return(["syn"])
+      allow(refresh_version_update_pull_request).to receive_messages(
+        close_pull_request: nil,
+        create_pull_request: nil,
+        update_pull_request: nil
+      )
+    end
+
+    shared_examples "update-types filtering per locked version" do
+      context "when only the newest locked line has a patch update" do
+        let(:available_updates) { { "3.0.9" => "3.0.10" } }
+
+        it "closes the pull request as up to date" do
+          refresh_version_update_pull_request.send(:check_and_update_pull_request, [dependency])
+
+          expect(refresh_version_update_pull_request).to have_received(:close_pull_request).with(reason: :up_to_date)
+          expect(refresh_version_update_pull_request).not_to have_received(:create_pull_request)
+          expect(refresh_version_update_pull_request).not_to have_received(:update_pull_request)
+        end
+      end
+
+      context "when one locked line has a minor update and another a patch update" do
+        let(:available_updates) { { "2.0.119" => "2.1.0", "3.0.9" => "3.0.10" } }
+
+        it "only includes the minor update in the refreshed pull request" do
+          refresh_version_update_pull_request.send(:check_and_update_pull_request, [dependency])
+
+          expect(Dependabot::DependencyChangeBuilder).to have_received(:create_from).with(
+            hash_including(updated_dependencies: [having_attributes(previous_version: "2.0.119", version: "2.1.0")])
+          )
+        end
+      end
+    end
+
+    context "when allow rules only permit major and minor updates" do
+      let(:job_definition) { allow_major_and_minor_job_definition }
+
+      it_behaves_like "update-types filtering per locked version"
+    end
+
+    context "when ignore rules exclude patch updates" do
+      let(:job_definition) { ignore_patch_job_definition }
+
+      it_behaves_like "update-types filtering per locked version"
     end
   end
 end

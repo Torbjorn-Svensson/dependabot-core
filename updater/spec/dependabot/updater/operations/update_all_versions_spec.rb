@@ -4,6 +4,7 @@
 require "spec_helper"
 require "support/dummy_pkg_helpers"
 require "support/dependency_file_helpers"
+require "support/multiple_locked_versions_context"
 
 require "dependabot/dependency_change"
 require "dependabot/dependency_snapshot"
@@ -516,6 +517,49 @@ RSpec.describe Dependabot::Updater::Operations::UpdateAllVersions do
           update_all_versions.send(:check_and_create_pull_request, dependency)
         end
       end
+    end
+  end
+
+  describe "#check_and_create_pull_request with a Cargo dependency locked at multiple versions" do
+    include_context "with a Cargo dependency locked at multiple versions"
+
+    before { allow(update_all_versions).to receive(:create_pull_request) }
+
+    shared_examples "update-types filtering per locked version" do
+      context "when only the newest locked line has a patch update" do
+        let(:available_updates) { { "3.0.9" => "3.0.10" } }
+
+        it "does not create a pull request" do
+          update_all_versions.send(:check_and_create_pull_request, dependency)
+
+          expect(update_all_versions).not_to have_received(:create_pull_request)
+        end
+      end
+
+      context "when one locked line has a minor update and another a patch update" do
+        let(:available_updates) { { "2.0.119" => "2.1.0", "3.0.9" => "3.0.10" } }
+
+        it "only includes the minor update in the pull request" do
+          update_all_versions.send(:check_and_create_pull_request, dependency)
+
+          expect(Dependabot::DependencyChangeBuilder).to have_received(:create_from).with(
+            hash_including(updated_dependencies: [having_attributes(previous_version: "2.0.119", version: "2.1.0")])
+          )
+          expect(update_all_versions).to have_received(:create_pull_request).with(stub_dependency_change)
+        end
+      end
+    end
+
+    context "when allow rules only permit major and minor updates" do
+      let(:job_definition) { allow_major_and_minor_job_definition }
+
+      it_behaves_like "update-types filtering per locked version"
+    end
+
+    context "when ignore rules exclude patch updates" do
+      let(:job_definition) { ignore_patch_job_definition }
+
+      it_behaves_like "update-types filtering per locked version"
     end
   end
 
