@@ -118,6 +118,7 @@ module Dependabot
         end
 
         # rubocop:disable Metrics/AbcSize
+        # rubocop:disable Metrics/CyclomaticComplexity
         # rubocop:disable Metrics/MethodLength
         # rubocop:disable Metrics/PerceivedComplexity
         sig { params(dependency: Dependabot::Dependency).void }
@@ -161,6 +162,11 @@ module Dependabot
           if updated_deps.empty?
             raise "Dependabot found some dependency requirements to unlock, yet it failed to update any dependencies"
           end
+
+          updated_deps = reject_ignored_locked_line_updates(
+            job: job, dependency: dependency, updated_deps: updated_deps
+          )
+          return Dependabot.logger.info("All updates for #{dependency.name} were ignored") if updated_deps.empty?
 
           if (existing_pr = existing_pull_request(updated_deps))
             deps = existing_pr.dependencies.map do |dep|
@@ -224,6 +230,7 @@ module Dependabot
         end
 
         # rubocop:enable Metrics/PerceivedComplexity
+        # rubocop:enable Metrics/CyclomaticComplexity
         # rubocop:enable Metrics/MethodLength
         # rubocop:enable Metrics/AbcSize
 

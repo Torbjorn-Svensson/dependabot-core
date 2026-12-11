@@ -258,6 +258,48 @@ module Dependabot
         )
       end
 
+      # Ignore ranges are derived from dependency.version, which is only the lowest locked line
+      # when several are locked, so re-check each line that was actually updated.
+      sig do
+        params(
+          job: Dependabot::Job,
+          dependency: Dependabot::Dependency,
+          updated_deps: T::Array[Dependabot::Dependency]
+        ).returns(T::Array[Dependabot::Dependency])
+      end
+      def reject_ignored_locked_line_updates(job:, dependency:, updated_deps:)
+        return updated_deps unless (dependency.metadata_array(:all_versions)&.length || 0) > 1
+
+        remaining = updated_deps.reject { |updated| ignored_locked_line_update?(job, dependency, updated) }
+        remaining.any? { |updated| updated.name == dependency.name } ? remaining : []
+      end
+
+      sig do
+        params(job: Dependabot::Job, dependency: Dependabot::Dependency, updated: Dependabot::Dependency)
+          .returns(T::Boolean)
+      end
+      def ignored_locked_line_update?(job, dependency, updated)
+        previous_version = updated.previous_version
+        version = updated.version
+        return false unless updated.name == dependency.name && previous_version && version
+
+        version_class = Dependabot::Utils.version_class_for_package_manager(dependency.package_manager)
+        return false unless version_class.correct?(version)
+
+        locked_line = Dependabot::Dependency.new(
+          name: dependency.name,
+          version: previous_version,
+          requirements: dependency.requirements,
+          package_manager: dependency.package_manager
+        )
+        requirement_class = Dependabot::Utils.requirement_class_for_package_manager(dependency.package_manager)
+        target_version = version_class.new(version)
+
+        job.ignore_conditions_for(locked_line).any? do |ignored|
+          requirement_class.requirements_array(ignored).any? { |req| req.satisfied_by?(target_version) }
+        end
+      end
+
       # Emits a counter when a GitHub Security blocklist entry applies to a
       # dependency Core is actively checking for updates.
       #
