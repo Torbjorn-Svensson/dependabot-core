@@ -5,6 +5,7 @@ require "toml-rb"
 require "open3"
 require "dependabot/shared_helpers"
 require "dependabot/cargo/helpers"
+require "dependabot/cargo/precise_update"
 require "dependabot/cargo/update_checker"
 require "dependabot/cargo/file_parser"
 require "dependabot/cargo/version"
@@ -62,7 +63,30 @@ module Dependabot
           raise Dependabot::DependencyFileNotResolvable, e.message
         end
 
+        # Releases can require versions that conflict with the rest of the lockfile, so a version being
+        # published, or a newer one being resolvable, doesn't mean that Cargo can select it.
+        sig { params(version: Gem::Version).returns(T::Boolean) }
+        def can_resolve_to?(version)
+          !resolve_version(precise: version).nil?
+        rescue SharedHelpers::HelperSubprocessFailed => e
+          return false if candidate_conflict?(e.message, version)
+
+          handle_cargo_errors(e)
+          false
+        end
+
         private
+
+        sig { params(message: String, version: Gem::Version).returns(T::Boolean) }
+        def candidate_conflict?(message, version)
+          return true if Helpers.version_conflict?(message)
+          return false unless message.include?("no matching package named") ||
+                              message.include?("cyclic package dependency:")
+
+          # Only skip a missing dependency or cycle if Cargo names this candidate in the chain.
+          candidate = Regexp.escape("#{dependency.name} v#{version}")
+          message.match?(/package `#{candidate}(?: \(registry `[^`]+`\))?`/)
+        end
 
         sig { returns(Dependency) }
         attr_reader :dependency
@@ -78,31 +102,47 @@ module Dependabot
 
         sig { returns(T.nilable(T.any(String, Gem::Version))) }
         def fetch_latest_resolvable_version
-          base_directory = T.must(prepared_dependency_files.first).directory
-          SharedHelpers.in_a_temporary_directory(base_directory) do
-            write_temporary_dependency_files
+          updated_version = resolve_version
+          return if updated_version.nil?
+          return updated_version if git_dependency?
 
-            SharedHelpers.with_git_configured(credentials: credentials) do
-              run_cargo_update_command
-            end
-
-            updated_version = fetch_version_from_new_lockfile
-
-            return if updated_version.nil?
-            return updated_version if git_dependency?
-
-            version_class.new(updated_version)
-          end
+          version_class.new(updated_version)
         rescue SharedHelpers::HelperSubprocessFailed => e
           retry if better_specification_needed?(e)
           handle_cargo_errors(e)
           nil
         end
 
-        sig { returns(T.nilable(T.any(String, Gem::Version))) }
-        def fetch_version_from_new_lockfile
-          check_rust_workspace_root unless File.exist?("Cargo.lock")
-          lockfile_content = File.read("Cargo.lock")
+        sig { params(precise: T.nilable(Gem::Version)).returns(T.nilable(String)) }
+        def resolve_version(precise: nil)
+          base_directory = T.must(prepared_dependency_files.first).directory
+          SharedHelpers.in_a_temporary_directory(base_directory) do
+            write_temporary_dependency_files
+
+            SharedHelpers.with_git_configured(credentials: credentials) do
+              if precise
+                run_cargo_command(
+                  "cargo update -p #{dependency_spec} --precise #{precise}",
+                  fingerprint: "cargo update -p <dependency_spec> --precise <version>"
+                )
+              else
+                run_cargo_update_command
+              end
+            end
+
+            check_rust_workspace_root unless File.exist?("Cargo.lock")
+            content = File.read("Cargo.lock")
+            next fetch_version_from_new_lockfile(content) unless precise
+
+            update = PreciseUpdate.new(
+              dependency: dependency, previous: T.must(dependency.version), target: precise.to_s
+            )
+            precise.to_s if update.applied?(T.must(lockfile&.content), content)
+          end
+        end
+
+        sig { params(lockfile_content: String).returns(T.nilable(String)) }
+        def fetch_version_from_new_lockfile(lockfile_content)
           versions = TomlRB.parse(lockfile_content).fetch("package")
                            .select { |p| p["name"] == dependency.name }
 

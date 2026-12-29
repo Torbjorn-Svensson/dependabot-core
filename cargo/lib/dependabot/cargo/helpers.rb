@@ -28,6 +28,12 @@ module Dependabot
         end
       end
 
+      sig { params(message: String).returns(T::Boolean) }
+      def self.version_conflict?(message)
+        message.include?("failed to select a version") || message.include?("no matching version") ||
+          message.include?("all possible versions conflict")
+      end
+
       # Strip per-registry `credential-provider` settings from .cargo/config.toml.
       #
       # Users may have entries like:

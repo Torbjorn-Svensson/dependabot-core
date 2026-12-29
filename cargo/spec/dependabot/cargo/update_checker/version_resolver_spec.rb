@@ -68,6 +68,156 @@ RSpec.describe Dependabot::Cargo::UpdateChecker::VersionResolver do
   let(:string_req) { "0.1.41" }
   let(:source) { nil }
 
+  describe "#can_resolve_to?" do
+    subject(:can_resolve_to) { resolver.can_resolve_to?(Dependabot::Cargo::Version.new("0.4.3")) }
+
+    let(:manifest_fixture_name) { "multiple_locked_versions" }
+    let(:lockfile_fixture_name) { "multiple_locked_versions" }
+    let(:dependency_name) { "getrandom" }
+    let(:dependency_version) { "0.4.2" }
+    let(:requirements) { [] }
+    let(:success) { true }
+    let(:output) { "    Updating getrandom v0.4.2 -> v0.4.3" }
+    let(:resolved_version) { "0.4.3" }
+    let(:resolved_lockfile) { lockfile.content.gsub("0.4.2", resolved_version) }
+
+    before do
+      status = instance_double(Process::Status, success?: success)
+      content = resolved_lockfile if success
+      allow(Open3).to receive(:capture2e) do
+        File.write("Cargo.lock", content) if success
+        [output, status]
+      end
+    end
+
+    it "asks Cargo for exactly that version" do
+      expect(can_resolve_to).to be(true)
+      expect(Open3).to have_received(:capture2e)
+        .with(anything, "cargo update -p getrandom:0.4.2 --precise 0.4.3")
+    end
+
+    context "when Cargo succeeds without moving the requested line" do
+      let(:resolved_version) { "0.4.2" }
+
+      it { is_expected.to be(false) }
+    end
+
+    context "when the requested version comes from a different registry" do
+      let(:resolved_lockfile) do
+        super().sub(/(name = "getrandom"\nversion = "0\.4\.3"\nsource = ")[^"]+/, '\1registry+https://other.example')
+      end
+
+      it { is_expected.to be(false) }
+    end
+
+    context "when Cargo repoints a consumer to an existing version" do
+      let(:dependency_name) { "bitflags" }
+      let(:dependency_version) { "1.3.2" }
+      let(:unprepared_dependency_files) { project_dependency_files("bitflags_coexisting") }
+      let(:resolved_lockfile) { fixture("updated_projects", "bitflags_coexisting", "Cargo.lock") }
+
+      it "accepts the target even though another consumer retains the old version" do
+        expect(resolver.can_resolve_to?(Dependabot::Cargo::Version.new("2.13.1"))).to be(true)
+      end
+    end
+
+    context "when the registry is unavailable" do
+      let(:success) { false }
+      let(:output) { "error: download of config.json failed" }
+
+      it "propagates the subprocess failure" do
+        expect { can_resolve_to }.to raise_error(Dependabot::SharedHelpers::HelperSubprocessFailed, /download/)
+      end
+    end
+
+    context "when a candidate has an unresolvable dependency graph" do
+      let(:missing) do
+        <<~CARGO
+          error: no matching package named `missing-crate` found
+          location searched: crates.io index
+          required by package `getrandom v0.4.4`
+        CARGO
+      end
+      let(:cycle) do
+        <<~CARGO
+          error: cyclic package dependency: package `bridge v1.0.0` depends on itself. Cycle:
+          package `bridge v1.0.0`
+              ... which satisfies dependency `bridge = "^1"` of package `getrandom v0.4.4`
+              ... which satisfies dependency `getrandom = "^0.4"` of package `bridge v1.0.0`
+        CARGO
+      end
+      let(:qualified) { "getrandom v0.4.4 (registry `local`)" }
+
+      def expect_fallback(diagnostic)
+        allow(Open3).to receive(:capture2e)
+          .with(anything, "cargo update -p getrandom:0.4.2 --precise 0.4.4")
+          .and_return([diagnostic, instance_double(Process::Status, success?: false)])
+
+        expect(resolver.can_resolve_to?(Dependabot::Cargo::Version.new("0.4.4"))).to be(false)
+        expect(can_resolve_to).to be(true)
+      end
+
+      it("continues after a missing dependency") { expect_fallback(missing) }
+      it("continues after a dependency cycle") { expect_fallback(cycle) }
+
+      it "continues after a missing indirect dependency" do
+        expect_fallback(<<~CARGO)
+          error: no matching package named `missing-crate` found
+          location searched: crates.io index
+          required by package `bridge v1.0.0`
+              ... which satisfies dependency `bridge = "^1"` of package `getrandom v0.4.4`
+        CARGO
+      end
+
+      it "continues after a missing dependency on an alternate registry" do
+        expect_fallback(missing.sub("getrandom v0.4.4", qualified))
+      end
+
+      it "continues after a cycle on an alternate registry" do
+        expect_fallback(cycle.sub("getrandom v0.4.4", qualified))
+      end
+    end
+
+    context "when the original project requires a missing package" do
+      let(:success) { false }
+      let(:output) { "error: no matching package named `missing-crate` found\nrequired by package `app v0.1.0`" }
+
+      it "reports the unresolvable project instead of skipping the candidate" do
+        expect { can_resolve_to }.to raise_error(Dependabot::DependencyFileNotResolvable, /missing-crate/)
+      end
+    end
+
+    context "when the cycle involves a different version with the same prefix" do
+      let(:success) { false }
+      let(:output) do
+        "error: cyclic package dependency: package `getrandom v0.4.30 (registry `local`)` depends on itself. Cycle:"
+      end
+
+      it "propagates the failure" do
+        expect { can_resolve_to }.to raise_error(Dependabot::SharedHelpers::HelperSubprocessFailed, /cyclic package/)
+      end
+    end
+
+    context "when the toolchain is unsupported" do
+      let(:success) { false }
+      let(:output) { "usage of sparse registries requires `-Z sparse-registry`" }
+
+      it "reports the toolchain error" do
+        expect { can_resolve_to }.to raise_error(Dependabot::DependencyFileNotEvaluatable)
+      end
+    end
+
+    context "when the version conflicts with other requirements" do
+      let(:success) { false }
+      let(:output) do
+        "error: failed to select a version for the requirement `getrandom = \"^0.4.0\"`\n" \
+          "candidate versions found which didn't match: 0.4.3"
+      end
+
+      it { is_expected.to be(false) }
+    end
+  end
+
   describe "latest_resolvable_version" do
     subject(:latest_resolvable_version) { resolver.latest_resolvable_version }
 
