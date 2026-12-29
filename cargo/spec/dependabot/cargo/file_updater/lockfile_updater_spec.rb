@@ -307,18 +307,8 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
               commands << command
 
               content = File.read("Cargo.lock")
-              if command.include?("getrandom:0.2.17")
-                content = content.sub(
-                  %(name = "getrandom"\nversion = "0.2.17"),
-                  %(name = "getrandom"\nversion = "0.2.18")
-                )
-              end
-              if command.include?("getrandom:0.4.2")
-                content = content.sub(
-                  %(name = "getrandom"\nversion = "0.4.2"),
-                  %(name = "getrandom"\nversion = "0.4.3")
-                )
-              end
+              content = update_getrandom(content, "0.2.17", "0.2.18") if command.include?("getrandom:0.2.17")
+              content = update_getrandom(content, "0.4.2", "0.4.3") if command.include?("getrandom:0.4.2")
               File.write("Cargo.lock", content)
             end
           end
@@ -331,22 +321,44 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
             )
           end
 
+          def update_getrandom(content, from, to)
+            content.sub(%(name = "getrandom"\nversion = "#{from}"), %(name = "getrandom"\nversion = "#{to}"))
+                   .gsub(%("getrandom #{from}"), %("getrandom #{to}"))
+          end
+
+          context "when one consumer uses both lines and both updates are required" do
+            before do
+              dependencies.each { |dep| dep.metadata[:cargo_precise_update] = true }
+              lockfile.content = lockfile.content.sub('"getrandom 0.4.2",', %("getrandom 0.2.17",\n "getrandom 0.4.2",))
+              allow(updater).to receive(:run_cargo_command) do |command, **|
+                previous, target = command.match(/getrandom:(\S+) --precise (\S+)/).captures
+                File.write("Cargo.lock", update_getrandom(File.read("Cargo.lock"), previous, target))
+              end
+            end
+
+            it "accepts both requested transitions" do
+              expect(updated_getrandom_versions.map(&:to_s)).to contain_exactly("0.2.18", "0.4.3")
+            end
+
+            context "with the higher line first" do
+              let(:dependencies) { super().reverse }
+
+              it "accepts both requested transitions" do
+                expect(updated_getrandom_versions.map(&:to_s)).to contain_exactly("0.2.18", "0.4.3")
+              end
+            end
+          end
+
           context "when the first command already resolves the second line" do
+            let(:second_version) { "0.4.3" }
+
             before do
               allow(updater).to receive(:run_cargo_command) do |command, **|
                 commands << command
                 next unless command.include?("getrandom:0.2.17")
 
-                content = File.read("Cargo.lock")
-                content = content.sub(
-                  %(name = "getrandom"\nversion = "0.2.17"),
-                  %(name = "getrandom"\nversion = "0.2.18")
-                )
-                content = content.sub(
-                  %(name = "getrandom"\nversion = "0.4.2"),
-                  %(name = "getrandom"\nversion = "0.4.3")
-                )
-                File.write("Cargo.lock", content)
+                content = update_getrandom(File.read("Cargo.lock"), "0.2.17", "0.2.18")
+                File.write("Cargo.lock", update_getrandom(content, "0.4.2", second_version))
               end
             end
 
@@ -355,6 +367,84 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
               expect(updated_lockfile_content).to include(%(name = "getrandom"\nversion = "0.4.3"))
               expect(commands).to eq(["cargo update -p getrandom:0.2.17"])
             end
+
+            context "when the first command moves past the required version" do
+              let(:second_version) { "0.4.4" }
+
+              it "rejects the newer version" do
+                dependency.metadata[:cargo_precise_update] = true
+                expect { updated_lockfile_content }
+                  .to raise_error(Dependabot::DependencyFileNotResolvable, /0\.4\.3/)
+              end
+            end
+          end
+        end
+
+        it "preserves the subprocess error for an ordinary update with conflicting versions" do
+          error = Dependabot::SharedHelpers::HelperSubprocessFailed.new(
+            message: "all possible versions conflict", error_context: {}
+          )
+          allow(updater).to receive(:run_cargo_command).and_raise(error)
+
+          expect { updated_lockfile_content }.to raise_error(error)
+        end
+
+        context "when the checker requires an exact version because other releases are excluded" do
+          let(:dependency_version) { "0.4.4" }
+
+          before do
+            dependency.metadata[:cargo_precise_update] = true
+            allow(updater).to receive(:run_cargo_command) do
+              content = File.read("Cargo.lock")
+              File.write("Cargo.lock", content.sub(%(version = "0.4.2"), %(version = "0.4.3")))
+            end
+          end
+
+          it "rejects an excluded lower release even after a successful command" do
+            expect { updated_lockfile_content }.to raise_error(Dependabot::DependencyFileNotResolvable, /0\.4\.4/)
+            expect(updater).to have_received(:run_cargo_command)
+              .with("cargo update -p getrandom:0.4.2 --precise 0.4.4", fingerprint: anything)
+          end
+        end
+
+        it "reports a precise update conflict without falling back to an unrestricted update" do
+          dependency.metadata[:cargo_precise_update] = true
+          error = Dependabot::SharedHelpers::HelperSubprocessFailed.new(
+            message: "failed to select a version for the requirement `getrandom = \"^0.4\"`",
+            error_context: {}
+          )
+          allow(updater).to receive(:run_cargo_command).and_raise(error)
+
+          expect { updated_lockfile_content }
+            .to raise_error(Dependabot::DependencyFileNotResolvable, /failed to select a version/)
+          expect(updater).to have_received(:run_cargo_command).once
+          expect(updater).to have_received(:run_cargo_command)
+            .with("cargo update -p getrandom:0.4.2 --precise 0.4.3", fingerprint: anything)
+        end
+
+        context "when a newer compatible version than the requested one exists" do
+          let(:commands) { [] }
+
+          before do
+            allow(updater).to receive(:run_cargo_command) do |command, **|
+              commands << command
+              content = File.read("Cargo.lock")
+              raise "getrandom 0.4.2 is not locked" unless content.include?(%(name = "getrandom"\nversion = "0.4.2"))
+
+              resolved_version = command[/--precise (\S+)/, 1] || "0.4.4"
+              File.write("Cargo.lock", content.gsub("0.4.2", resolved_version))
+            end
+          end
+
+          it "accepts a newer compatible version without a constraint" do
+            expect(updated_getrandom_versions).to eq([Gem::Version.new("0.2.17"), Gem::Version.new("0.4.4")])
+            expect(commands).to eq(["cargo update -p getrandom:0.4.2"])
+          end
+
+          it "requests the precise version directly when the checker excluded the newer version" do
+            dependency.metadata[:cargo_precise_update] = true
+            expect(updated_getrandom_versions).to eq([Gem::Version.new("0.2.17"), Gem::Version.new("0.4.3")])
+            expect(commands).to eq(["cargo update -p getrandom:0.4.2 --precise 0.4.3"])
           end
         end
 
@@ -367,6 +457,15 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
           end
 
           it "rejects the unchanged package even though a higher line exists" do
+            expect { updated_lockfile_content }.to raise_error("Failed to update getrandom!")
+          end
+
+          it "restores the plain result for validation after an optional retry fails" do
+            allow(updater).to receive(:run_cargo_command).with(/--precise/, fingerprint: anything) do
+              File.write("Cargo.lock", "")
+              raise Dependabot::SharedHelpers::HelperSubprocessFailed.new(message: "download failed", error_context: {})
+            end
+
             expect { updated_lockfile_content }.to raise_error("Failed to update getrandom!")
           end
         end
@@ -419,7 +518,7 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
         end
       end
 
-      context "when the target major already coexists and the plain update repoints an edge" do
+      context "when the target major already coexists" do
         # bitflags coexists at two majors:
         #   app    -> 1.3.2   (manifest bumped 1.3 -> 2.4)
         #   keeper -> 1.3.2   (pins 1.3)
@@ -446,7 +545,7 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
           resolved = resolved_lockfile
           allow(updater).to receive(:run_cargo_command) do |command, **|
             commands << command
-            File.write("Cargo.lock", resolved) unless command.include?("--precise")
+            File.write("Cargo.lock", resolved)
           end
         end
 
@@ -454,6 +553,76 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
           expect(updated_lockfile_content)
             .to include(%(name = "app"\nversion = "0.1.0"\ndependencies = [\n "bitflags 2.13.1",))
           expect(commands).to eq(["cargo update -p bitflags:1.3.2"])
+        end
+
+        context "when the target version is required" do
+          before { dependency.metadata[:cargo_precise_update] = true }
+
+          it "accepts a consumer moving to the target while another retains the previous version" do
+            expect(updated_lockfile_content).to eq(resolved_lockfile)
+          end
+
+          it "accepts consolidation when Cargo drops the version qualifiers" do
+            consolidated = resolved_lockfile.sub(/\[\[package\]\]\nname = "bitflags"\nversion = "1.3.2".*?\n\n/m, "")
+                                            .gsub(/"bitflags (1\.3\.2|2\.13\.1)"/, '"bitflags"')
+            allow(updater).to receive(:run_cargo_command) { File.write("Cargo.lock", consolidated) }
+
+            expect(updated_lockfile_content).to eq(consolidated)
+          end
+
+          context "when a grouped update changes a consumer" do
+            let(:original_lockfile) do
+              fixture("projects", "bitflags_coexisting", "Cargo.lock")
+                .sub('name = "app"', %(name = "app"\nsource = "registry+https://github.com/rust-lang/crates.io-index"))
+            end
+            let(:dependency_files) do
+              super().each { |file| file.content = original_lockfile if file.name == "Cargo.lock" }
+            end
+            let(:dependencies) do
+              [
+                Dependabot::Dependency.new(
+                  name: "app",
+                  version: "0.2.0",
+                  previous_version: "0.1.0",
+                  requirements: [],
+                  previous_requirements: [],
+                  package_manager: "cargo"
+                ),
+                dependency
+              ]
+            end
+            let(:resolved_lockfile) do
+              original_lockfile.sub('version = "0.1.0"', 'version = "0.2.0"').gsub("1.3.2", "3.0.0")
+            end
+
+            it "rejects consumers moving past the target even though another already uses it" do
+              expect { updated_lockfile_content }.to raise_error(Dependabot::DependencyFileNotResolvable, /2\.13\.1/)
+            end
+
+            context "when one consumer moves to the target and another moves past it" do
+              let(:resolved_lockfile) { super().sub('"bitflags 3.0.0"', '"bitflags 2.13.1"') }
+
+              it "rejects the split when the consumer is updated first" do
+                expect { updated_lockfile_content }.to raise_error(Dependabot::DependencyFileNotResolvable, /2\.13\.1/)
+              end
+
+              context "when the precise update runs first" do
+                let(:dependencies) { super().reverse }
+
+                it "rejects the split" do
+                  expect { updated_lockfile_content }
+                    .to raise_error(Dependabot::DependencyFileNotResolvable, /2\.13\.1/)
+                end
+              end
+            end
+
+            it "recognizes the updated consumer moving to the target" do
+              resolved = original_lockfile.sub('version = "0.1.0"', 'version = "0.2.0"')
+                                          .sub('"bitflags 1.3.2"', '"bitflags 2.13.1"')
+              allow(updater).to receive(:run_cargo_command) { File.write("Cargo.lock", resolved) }
+              expect(updated_lockfile_content).to eq(resolved)
+            end
+          end
         end
       end
 

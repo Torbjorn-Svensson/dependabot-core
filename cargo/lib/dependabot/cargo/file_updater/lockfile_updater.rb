@@ -9,6 +9,7 @@ require "dependabot/cargo/file_updater"
 require "dependabot/cargo/file_updater/manifest_updater"
 require "dependabot/cargo/file_parser"
 require "dependabot/cargo/helpers"
+require "dependabot/cargo/precise_update"
 require "dependabot/shared_helpers"
 module Dependabot
   module Cargo
@@ -86,6 +87,11 @@ module Dependabot
               @current_dependency = dependency_to_update
               next if previous_line_already_replaced?
 
+              if dependency.metadata_boolean(:cargo_precise_update)
+                run_required_precise_update
+                next
+              end
+
               lockfile_before = File.read("Cargo.lock")
               run_cargo_command(
                 "cargo update -p #{dependency_spec}",
@@ -95,6 +101,25 @@ module Dependabot
               force_precise_update if precise_update_needed?(lockfile_before)
             end
           end
+        end
+
+        sig { void }
+        def run_precise_update
+          run_cargo_command(
+            "cargo update -p #{dependency_spec} --precise #{dependency.version}",
+            fingerprint: "cargo update -p <dependency_spec> --precise <version>"
+          )
+        end
+
+        # An unrestricted update could select an excluded release, so a
+        # version conflict must fail the update rather than trigger a retry.
+        sig { void }
+        def run_required_precise_update
+          run_precise_update
+        rescue SharedHelpers::HelperSubprocessFailed => e
+          raise unless Helpers.version_conflict?(e.message)
+
+          raise Dependabot::DependencyFileNotResolvable, e.message
         end
 
         # The `--precise` retry is a best-effort recovery, not a hard gate. If
@@ -107,10 +132,7 @@ module Dependabot
         sig { void }
         def force_precise_update
           lockfile_before_precise = File.read("Cargo.lock")
-          run_cargo_command(
-            "cargo update -p #{dependency_spec} --precise #{dependency.version}",
-            fingerprint: "cargo update -p <dependency_spec> --precise <version>"
-          )
+          run_precise_update
         rescue Dependabot::SharedHelpers::HelperSubprocessFailed => e
           Dependabot.logger.info(
             "Precise fallback for #{dependency.name} failed (#{e.message.lines.first&.strip}); " \
@@ -176,7 +198,11 @@ module Dependabot
 
         sig { params(updated_lockfile: String).void }
         def validate_dependency_update(updated_lockfile)
-          return if desired_version_present?(updated_lockfile)
+          return if desired_update_applied?(updated_lockfile)
+          if dependency.metadata_boolean(:cargo_precise_update)
+            raise Dependabot::DependencyFileNotResolvable,
+                  "Cargo can't update #{dependency.name} from #{dependency.previous_version} to #{dependency.version}"
+          end
           return if git_line_resolved_differently?(updated_lockfile)
 
           raise "Failed to update #{dependency.name}!" unless dependency_updated?(updated_lockfile, dependency)
@@ -188,6 +214,21 @@ module Dependabot
             "Cargo selected version #{actual_version} instead of #{dependency.version} " \
             "for #{dependency.name} due to dependency constraints"
           )
+        end
+
+        # The requested version may already be locked for another consumer.
+        # For precise updates, verify that dependency references actually
+        # moved to the target rather than checking its presence alone.
+        sig { params(updated_lockfile: String).returns(T::Boolean) }
+        def desired_update_applied?(updated_lockfile)
+          return desired_version_present?(updated_lockfile) unless dependency.metadata_boolean(:cargo_precise_update)
+
+          PreciseUpdate.new(
+            dependency: dependency,
+            previous: T.must(dependency.previous_version),
+            target: T.must(dependency.version),
+            updates: dependencies
+          ).applied?(T.must(lockfile.content), updated_lockfile)
         end
 
         sig { params(error: StandardError).returns(T.noreturn) }
