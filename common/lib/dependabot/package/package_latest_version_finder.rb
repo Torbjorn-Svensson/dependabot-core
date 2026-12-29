@@ -394,17 +394,26 @@ module Dependabot
           .returns(T.nilable(Dependabot::Package::PackageRelease))
       end
       def fetch_latest_release(language_version: nil)
+        filtered_latest_releases(language_version: language_version).max_by(&:version)
+      end
+
+      # Keep filtering separate from selection so ecosystems can consider
+      # older permitted releases when the latest one cannot be resolved.
+      sig do
+        overridable.params(language_version: T.nilable(T.any(String, Dependabot::Version)))
+                   .returns(T::Array[Dependabot::Package::PackageRelease])
+      end
+      def filtered_latest_releases(language_version:)
         releases = available_versions
-        return unless releases
+        return [] unless releases
 
         releases = filter_yanked_versions(releases)
-        releases = @cooldown_tracker.filter(language_version:, requirements: false) do
+        @cooldown_tracker.filter(language_version:, requirements: false) do
           filtered = filter_by_cooldown(releases)
           filtered = filter_prerelease_versions(filter_unsupported_versions(filtered, language_version))
           filtered = filter_ignored_versions(filtered)
           apply_post_fetch_latest_versions_filter(filtered)
         end
-        releases.max_by(&:version)
       end
 
       sig do

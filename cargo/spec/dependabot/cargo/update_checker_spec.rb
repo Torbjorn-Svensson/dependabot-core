@@ -638,6 +638,9 @@ RSpec.describe Dependabot::Cargo::UpdateChecker do
         latest_version: Dependabot::Cargo::Version.new("0.4.3"),
         lowest_security_fix_version: Dependabot::Cargo::Version.new("0.4.3")
       )
+      allow(latest_version_finder).to receive(:permitted_versions_up_to) do |ceiling|
+        %w(0.4.3 0.2.17).map { |version| Dependabot::Cargo::Version.new(version) }.select { |v| v <= ceiling }
+      end
       allow(Dependabot::Cargo::UpdateChecker::LatestVersionFinder)
         .to receive(:new).and_return(latest_version_finder)
     end
@@ -857,20 +860,30 @@ RSpec.describe Dependabot::Cargo::UpdateChecker do
       }
     end
     let(:versions) { %w(0.2.17 0.4.2 0.4.3) }
+    let(:yanked_versions) { [] }
+    let(:release_dates) { { "0.4.3" => nil } }
     let(:crates_response) do
       releases = versions.map do |num|
-        { num:, yanked: false, created_at: num == "0.4.3" ? nil : "2024-01-01T00:00:00Z" }
+        { num:, yanked: yanked_versions.include?(num), created_at: release_dates.fetch(num, "2024-01-01T00:00:00Z") }
       end
       { versions: releases }.to_json
     end
     let(:resolved) { { "0.2.17" => "0.2.17", "0.4.2" => "0.4.3" } }
+    let(:attempts) { [] }
+    let(:conflicts) { [] }
+    let(:updates) { checker.updated_dependencies(requirements_to_unlock: :own) }
 
     before do
       allow(Dependabot::Cargo::UpdateChecker::VersionResolver).to receive(:new) do |dependency:, **|
         instance_double(
           Dependabot::Cargo::UpdateChecker::VersionResolver,
           latest_resolvable_version: Dependabot::Cargo::Version.new(resolved.fetch(dependency.version))
-        )
+        ).tap do |resolver|
+          allow(resolver).to receive(:can_resolve_to?) do |candidate|
+            attempts << candidate.to_s
+            !conflicts.include?(candidate.to_s)
+          end
+        end
       end
     end
 
@@ -898,6 +911,137 @@ RSpec.describe Dependabot::Cargo::UpdateChecker do
       it "proposes the permitted minor update but ignores the patch update" do
         expect(checker.updated_dependencies(requirements_to_unlock: :own))
           .to contain_exactly(having_attributes(previous_version: "2.0.119", version: "2.1.0"))
+      end
+
+      context "when the compatible minor is ignored below an unreachable major" do
+        let(:versions) { super() + %w(2.0.120 2.0.121) }
+        let(:ranges) { super().merge("2.0.119" => Dependabot::Cargo::Version.new("2.0.119").ignored_minor_versions) }
+        let(:conflicts) { ["2.0.121"] }
+
+        it "tries permitted patches newest first and requires the exact resolvable version" do
+          expect(checker).not_to be_up_to_date
+          expect(updates).to contain_exactly(having_attributes(previous_version: "2.0.119", version: "2.0.120"))
+          expect(updates.first.metadata_boolean(:cargo_precise_update)).to be(true)
+          expect(attempts).to eq(%w(2.0.121 2.0.120))
+        end
+
+        context "when neither patch resolves" do
+          let(:conflicts) { %w(2.0.121 2.0.120) }
+
+          it "still reports the ignored updates" do
+            expect { checker.latest_version }.to raise_error(Dependabot::AllVersionsIgnored)
+            expect(attempts).to eq(conflicts)
+          end
+        end
+      end
+    end
+
+    context "when an explicit ignore applies to every locked version" do
+      let(:versions) { super() + ["0.4.4"] }
+      let(:options) { {} }
+      let(:ignored_versions) { ["= 0.4.4"] }
+      let(:resolved) { super().merge("0.4.2" => "0.4.4") }
+
+      it "verifies the lower patch with Cargo instead of assuming the registry maximum resolves" do
+        expect(checker.updated_dependencies(requirements_to_unlock: :none))
+          .to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.3"))
+        expect(attempts).to eq(["0.4.3"])
+      end
+
+      context "when Cargo initially selects a permitted patch" do
+        let(:resolved) { super().merge("0.4.2" => "0.4.3") }
+
+        it "pins the patch so a later lockfile update cannot select the ignored release" do
+          expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.3"))
+          expect(updates.first.metadata_boolean(:cargo_precise_update)).to be(true)
+          expect(attempts).to be_empty
+        end
+      end
+
+      context "when the lower patch is vulnerable" do
+        let(:security_advisories) do
+          [Dependabot::SecurityAdvisory.new(
+            dependency_name: dependency_name,
+            package_manager: "cargo",
+            vulnerable_versions: [Dependabot::Cargo::Requirement.new(">= 0.4.2, < 0.4.4")]
+          )]
+        end
+
+        it "does not try the vulnerable fallback" do
+          expect { checker.latest_version }.to raise_error(Dependabot::AllVersionsIgnored)
+          expect(attempts).to be_empty
+        end
+      end
+    end
+
+    context "when Cargo selects a release marked as yanked in the registry" do
+      let(:options) { {} }
+      let(:ignored_versions) { [] }
+      let(:versions) { super() + ["0.4.4"] }
+      let(:yanked_versions) { ["0.4.4"] }
+      let(:resolved) { super().merge("0.4.2" => "0.4.4") }
+
+      it "pins the newest resolvable non-yanked patch" do
+        expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.3"))
+        expect(updates.first.metadata_boolean(:cargo_precise_update)).to be(true)
+        expect(attempts).to eq(["0.4.3"])
+      end
+
+      context "when a newer major is available but the older patch cannot resolve" do
+        let(:versions) { super() + ["0.5.0"] }
+        let(:conflicts) { ["0.4.3"] }
+
+        it "does not accept the yanked patch below the registry maximum" do
+          expect(updates).to be_empty
+          expect(attempts).to eq(["0.4.3"])
+        end
+      end
+    end
+
+    context "with a cooldown configured below an unreachable major" do
+      let(:versions) { super() + %w(0.4.4 0.5.0) }
+      let(:ranges) { {} }
+      let(:ignored_versions) { [] }
+      let(:resolved) { super().merge("0.4.2" => "0.4.4") }
+      let(:update_cooldown) { Dependabot::Package::ReleaseCooldownOptions.new(default_days: 7) }
+      let(:release_dates) { super().merge("0.4.4" => Time.now.utc.iso8601) }
+
+      it "pins the older patch and reports its missing release date when the newer patch is cooling down" do
+        expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.3"))
+        expect(updates.first.metadata_boolean(:cargo_precise_update)).to be(true)
+        expect(Dependabot::UpdateCheckers::CooldownCalculation.cooldown_date_unavailable?(dependency)).to be(true)
+      end
+
+      context "when all releases are outside the cooldown period" do
+        let(:release_dates) { {} }
+
+        it "keeps Cargo's selection without requiring a precise update" do
+          expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.4"))
+          expect(updates.first.metadata_boolean(:cargo_precise_update)).to be_falsey
+          expect(attempts).to be_empty
+        end
+      end
+
+      context "when only a yanked release is within the cooldown period" do
+        let(:yanked_versions) { ["0.4.4"] }
+        let(:resolved) { super().merge("0.4.2" => "0.4.3") }
+        let(:release_dates) { { "0.4.4" => Time.now.utc.iso8601 } }
+
+        it "does not require a precise update for the permitted patch" do
+          expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.3"))
+          expect(updates.first.metadata_boolean(:cargo_precise_update)).to be_falsey
+        end
+      end
+
+      context "when the registry listing omits the patch selected by Cargo" do
+        let(:versions) { super() - ["0.4.4"] }
+        let(:release_dates) { {} }
+
+        it "keeps Cargo's selection and reports the missing release date" do
+          expect(updates).to contain_exactly(having_attributes(previous_version: "0.4.2", version: "0.4.4"))
+          expect(Dependabot::UpdateCheckers::CooldownCalculation.cooldown_date_unavailable?(dependency)).to be(true)
+          expect(attempts).to be_empty
+        end
       end
     end
 

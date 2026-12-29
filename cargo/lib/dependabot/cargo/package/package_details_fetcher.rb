@@ -54,11 +54,12 @@ module Dependabot
         end
         def fetch
           releases = T.cast(crates_listing.fetch("versions", []), T::Array[T::Hash[String, T.anything]])
-          package_releases = releases.reject { |v| v["yanked"] }.map do |release|
+          package_releases = releases.map do |release|
             package_release(
               version: release_version(release),
               released_at: released_at(release),
-              rust_version: rust_version(release)
+              rust_version: rust_version(release),
+              yanked: T.cast(release.fetch("yanked", false), T::Boolean)
             )
           end
 
@@ -214,7 +215,7 @@ module Dependabot
             yanked: T::Boolean
           ).returns(Dependabot::Package::PackageRelease)
         end
-        def package_release(version:, released_at:, rust_version:, yanked: false)
+        def package_release(version:, released_at:, rust_version:, yanked:)
           Dependabot::Package::PackageRelease.new(
             version: Cargo::Version.new(version),
             released_at: released_at,

@@ -46,7 +46,11 @@ module Dependabot
                 .returns(T::Array[Dependabot::Dependency])
       end
       def updated_dependencies(requirements_to_unlock:)
-        return super unless multiple_locked_versions?
+        unless multiple_locked_versions?
+          updates = super
+          updates.each { |update| update.metadata[:cargo_precise_update] = true if precise_update_required?(update) }
+          return updates
+        end
 
         results, ignored_count = locked_version_results([]) do |checker|
           checker.updated_dependencies(requirements_to_unlock: requirements_to_unlock)
@@ -54,6 +58,7 @@ module Dependabot
         updates = results.flatten
         raise Dependabot::AllVersionsIgnored if ignored_count.positive? && updates.empty?
 
+        propagate_locked_version_cooldown if update_cooldown
         updates
       end
 
@@ -309,11 +314,13 @@ module Dependabot
 
         resolver = version_resolver(unlock_requirement: unlock_requirement)
         result = resolver.latest_resolvable_version
-        return result unless result.is_a?(Gem::Version) && checking_individual_locked_version?
+        return result unless result.is_a?(Gem::Version) && resolving_transitive_version?
 
         # Cargo's newest compatible release may be ignored even when the registry's latest release is permitted.
-        return result unless result > current_version && ignored_version?(result)
-        return current_version unless raise_on_ignored
+        selected = transitive_version(result, resolver)
+        latest_version_finder.track_selected_cooldown(selected) if update_cooldown
+        return selected if selected
+        return current_version unless raise_on_ignored && ignored_version?(result)
 
         @ignored_unlock_modes ||= T.let(Set.new, T.nilable(T::Set[T::Boolean]))
         @ignored_unlock_modes.add(unlock_requirement)
@@ -341,6 +348,9 @@ module Dependabot
       def fetch_latest_resolvable_version(unlock_requirement:)
         result = resolve_version(unlock_requirement: unlock_requirement)
 
+        # A registry maximum is not necessarily resolvable under transitive constraints.
+        return result if resolving_transitive_version?
+
         # If the resolver returns a version higher than latest_version, cap it at latest_version
         # This handles cases where the resolver might pick prereleases or incorrect versions
         # Only apply this logic for semantic versions, not git SHAs
@@ -353,6 +363,54 @@ module Dependabot
         else
           result
         end
+      end
+
+      # Resolve transitive updates for individual registry versions only.
+      # Dependencies locked at multiple versions delegate resolution to their individual checkers.
+      sig { returns(T::Boolean) }
+      def resolving_transitive_version?
+        return checking_individual_locked_version? if locked_version_ignores.any?
+
+        !dependency.top_level? && !git_dependency? && !git_subdependency? && !multiple_locked_versions?
+      end
+
+      # Earlier updates in a batch can change what an unrestricted Cargo command selects.
+      sig { params(update: Dependabot::Dependency).returns(T::Boolean) }
+      def precise_update_required?(update)
+        return false unless resolving_transitive_version?
+        return true if @precise_version == update.version || ignored_versions.any? || security_advisories.any?
+
+        !update_cooldown.nil? && latest_version_finder.cooldown_restricts_updates?
+      end
+
+      # If Cargo selects an excluded release, try older permitted versions
+      # in descending order. Each fallback must be verified by Cargo because
+      # being published does not guarantee compatibility with the lockfile.
+      sig { params(resolved: Gem::Version, resolver: VersionResolver).returns(T.nilable(Gem::Version)) }
+      def transitive_version(resolved, resolver)
+        return resolved if resolved <= current_version
+        return resolved if unconstrained_version?(resolved)
+
+        latest_version_finder.permitted_versions_up_to(resolved).each do |candidate|
+          break if candidate <= current_version
+          next if vulnerable_version?(candidate)
+          return candidate if candidate == resolved
+          next unless resolver.can_resolve_to?(candidate)
+
+          @precise_version = T.let(candidate.to_s, T.nilable(String))
+          return candidate
+        end
+
+        nil
+      end
+
+      # A release below the registry maximum may have been yanked.
+      sig { params(resolved: Gem::Version).returns(T::Boolean) }
+      def unconstrained_version?(resolved)
+        return false if update_cooldown || ignored_versions.any? || security_advisories.any?
+
+        latest = latest_version
+        latest.is_a?(Gem::Version) && resolved == latest
       end
 
       sig { returns(T.nilable(T.any(String, Gem::Version))) }
@@ -589,8 +647,13 @@ module Dependabot
 
         locked_version_dependencies.select do |candidate|
           version = version_class.new(T.must(candidate.version))
-          security_advisories.any? { |advisory| advisory.vulnerable?(version) }
+          vulnerable_version?(version)
         end
+      end
+
+      sig { params(version: Gem::Version).returns(T::Boolean) }
+      def vulnerable_version?(version)
+        security_advisories.any? { |advisory| advisory.vulnerable?(version) }
       end
 
       sig { returns(GitCommitChecker) }
