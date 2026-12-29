@@ -128,4 +128,120 @@ RSpec.describe Dependabot::Cargo::PreciseUpdate do
 
     expect(applied?(original, updated)).to be(true)
   end
+
+  it "tracks a Git consumer across revisions even when its package version changes" do
+    source = "git+https://example.com/parent?branch=main"
+    original = lockfile("parent 1.0.0 #{source}#aaaaaaa" => ["1.0.0"])
+    updated = lockfile("parent 1.1.0 #{source}#bbbbbbb" => ["1.0.1"])
+
+    expect(applied?(original, updated)).to be(true)
+  end
+
+  context "when the batch changes a Git pin" do
+    sig { params(prefix: String).returns(Dependabot::Dependency) }
+    def parent(prefix = "")
+      source = { type: "git", url: "https://example.com/parent" }
+      requirement = { file: "Cargo.toml", requirement: nil, groups: ["dependencies"] }
+      Dependabot::Dependency.new(
+        name: "parent",
+        previous_version: "aaaaaaa",
+        version: "bbbbbbb",
+        previous_requirements: [requirement.merge(source: source.merge(ref: "#{prefix}v1"))],
+        requirements: [requirement.merge(source: source.merge(ref: "#{prefix}v2"))],
+        package_manager: "cargo"
+      )
+    end
+
+    context "with a nested crate from the pinned repository" do
+      sig { params(pin: String, version: String, keeper: T.nilable(String)).returns(String) }
+      def nested_lockfile(pin, version, keeper: nil)
+        source = "git+https://example.com/parent?tag=#{pin}"
+        crates = { "parent 1.0.0 #{source}" => [], "inner 1.0.0 #{source}" => [version] }
+        crates["keeper 1.0.0"] = [keeper] if keeper
+        lockfile(crates)
+      end
+
+      it "tracks the nested crate only at the revision resolved for the parent" do
+        original = nested_lockfile("v1#aaaaaaa", "1.0.0")
+        updated = nested_lockfile("v2#bbbbbbb", "1.0.1")
+
+        expect(applied?(original, updated, parent)).to be(true)
+        expect(applied?(original, updated.gsub("bbbbbbb", "ccccccc"), parent)).to be(true)
+        expect(applied?(original, updated.sub("inner", "other"), parent)).to be(false)
+        expect(applied?(original, updated.sub("bbbbbbb", "ccccccc"), parent)).to be(false)
+      end
+
+      it "rejects a conflicting nested crate even if another consumer moves to the target" do
+        original = nested_lockfile("v1#aaaaaaa", "1.0.0", keeper: "1.0.0")
+        updated = nested_lockfile("v2#bbbbbbb", "3.0.0", keeper: "1.0.1")
+
+        expect(applied?(original, updated, parent)).to be(false)
+      end
+
+      it "does not count unchanged nested crates at coexisting pins as a movement" do
+        old_source = "git+https://example.com/parent?tag=v1#aaaaaaa"
+        new_source = "git+https://example.com/parent?tag=v2#bbbbbbb"
+        both = { "inner 1.0.0 #{old_source}" => ["1.0.0"], "inner 1.0.0 #{new_source}" => ["1.0.1"] }
+        original = lockfile(both.merge("parent 1.0.0 #{old_source}" => []))
+        updated = lockfile(both.merge("parent 2.0.0 #{new_source}" => []))
+
+        expect(applied?(original, updated, parent)).to be(false)
+      end
+    end
+
+    it "tracks the same pin across lockfile formats without decoding twice" do
+      pinned_parent = parent("release+build/")
+      source = "git+https://example.com/parent?tag="
+      original = "version = 3\n" + lockfile("parent 1.0.0 #{source}release+build/v1#aaaaaaa" => ["1.0.0"])
+      updated = "version = 4\n" + lockfile("parent 2.0.0 #{source}release%2Bbuild%2Fv2#bbbbbbb" => ["1.0.1"])
+
+      expect(applied?(original, updated, pinned_parent)).to be(true)
+      expect(applied?(original, updated.gsub("%2F", "%252F"), pinned_parent)).to be(false)
+    end
+
+    it "tracks only explicitly requested tag and rev transitions" do
+      %w(tag rev).each do |kind|
+        source = "git+https://example.com/parent?#{kind}"
+        original = lockfile("parent 1.0.0 #{source}=v1#aaaaaaa" => ["1.0.0"])
+        updated = lockfile("parent 2.0.0 #{source}=v2#bbbbbbb" => ["1.0.1"])
+
+        expect(applied?(original, updated, parent)).to be(true)
+        expect(applied?(original, updated)).to be(false)
+        expect(applied?(original, updated.sub("=v2", "=v3"), parent)).to be(false)
+        expect(applied?(original, updated.sub("/parent?", "/fork?"), parent)).to be(false)
+      end
+    end
+
+    it "rejects conflicting plain and escaped pins even when another consumer moves to the target" do
+      { "" => "", "release+build/" => "release%2Bbuild%2F" }.each do |prefix, encoded|
+        source = "git+https://example.com/parent?tag=#{encoded}"
+        original = lockfile("parent 1.0.0 #{source}v1#aaaaaaa" => ["1.0.0"], "keeper 1.0.0" => ["1.0.0"])
+        updated = lockfile("parent 2.0.0 #{source}v2#bbbbbbb" => ["3.0.0"], "keeper 1.0.0" => ["1.0.1"])
+
+        moved = updated.sub("bbbbbbb", "ccccccc")
+        expect(applied?("version = 4\n#{original}", "version = 4\n#{updated}", parent(prefix))).to be(false)
+        expect(applied?("version = 4\n#{original}", "version = 4\n#{moved}", parent(prefix))).to be(false)
+      end
+    end
+  end
+
+  it "does not let another consumer mask a conflicting Git revision update" do
+    source = "git+https://example.com/parent?branch=main"
+    original = lockfile("parent 1.0.0 #{source}#aaaaaaa" => ["1.0.0"], "keeper 1.0.0" => ["1.0.0"])
+    updated = lockfile("parent 1.0.0 #{source}#bbbbbbb" => ["3.0.0"], "keeper 1.0.0" => ["1.0.1"])
+
+    expect(applied?(original, updated)).to be(false)
+  end
+
+  it "does not conflate Git consumers on different branches, repositories or coexisting revisions" do
+    source = "git+https://example.com/parent?branch=main"
+    original = lockfile("parent 1.0.0 #{source}#aaaaaaa" => ["1.0.0"])
+    other_branch = lockfile("parent 1.0.0 #{source.sub('main', 'other')}#bbbbbbb" => ["1.0.1"])
+    other_repo = lockfile("parent 1.0.0 #{source.sub('parent', 'fork')}#bbbbbbb" => ["1.0.1"])
+    both = lockfile("parent 1.0.0 #{source}#aaaaaaa" => ["1.0.0"], "parent 1.0.0 #{source}#bbbbbbb" => ["1.0.1"])
+
+    expect(applied?(original, other_branch)).to be(false)
+    expect(applied?(original, other_repo)).to be(false)
+    expect(applied?(original, both)).to be(false)
+  end
 end

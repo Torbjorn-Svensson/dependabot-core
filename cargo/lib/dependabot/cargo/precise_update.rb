@@ -45,10 +45,99 @@ module Dependabot
         transitions[[@name, @previous, source]] = @target
         before = graph(packages)
         after = graph(Helpers.lockfile_packages(updated))
-        moved_to_target?(before, after, source, transitions)
+        linked = with_updated_git_pins(before, after, transitions)
+        moved_to_target?(before, linked, source, transitions)
       end
 
       private
+
+      # Path dependencies inside a Git repository move with the pinned crate.
+      # Match each crate by name at the same pair of sources and revisions.
+      sig { params(before: Graph, after: Graph, transitions: Transitions).returns(Graph) }
+      def with_updated_git_pins(before, after, transitions)
+        linked = after.dup
+        each_updated_git_pin(before, after) do |old_source, previous, new_source, revision|
+          before.each do |(name, source), versions|
+            next unless source == old_source && versions.key?(previous)
+
+            identity = [name, old_source]
+            replacement = [name, new_source]
+            next if after.fetch(identity, {}).key?(previous) && before.fetch(replacement, {}).key?(revision)
+
+            edges = after[replacement]&.[](revision)
+            next unless edges
+
+            transitions[[name, previous, old_source]] = revision
+            linked[identity] = linked.fetch(identity, {}).merge(revision => edges)
+          end
+        end
+        linked
+      end
+
+      # Only link explicitly requested pin changes confirmed by the original
+      # and updated lockfiles, so unrelated refs of the same repository
+      # remain independent.
+      sig do
+        params(
+          before: Graph,
+          after: Graph,
+          block: T.proc.params(old_source: String, previous: String, new_source: String, revision: String).void
+        ).void
+      end
+      def each_updated_git_pin(before, after, &block)
+        @updates.each do |update|
+          previous = update.previous_version
+          target = update.version
+          next unless previous && target
+
+          git_pin_sources(update).each do |old_source, new_source|
+            next unless before.fetch([update.name, old_source], {}).key?(previous)
+
+            revisions = after[[update.name, new_source]]
+            next unless revisions
+
+            # Cargo may resolve a moved tag to a different commit.
+            revision = revisions.one? ? T.must(revisions.keys.first) : target
+            next unless revisions.key?(revision)
+
+            yield old_source, previous, new_source, revision
+          end
+        end
+      end
+
+      # The parser stores both tags and revisions as refs, but Cargo.lock
+      # distinguishes between them. Generate both possible source identities.
+      sig { params(update: Dependabot::Dependency).returns(T::Hash[String, String]) }
+      def git_pin_sources(update)
+        sources = T.let({}, T::Hash[String, String])
+        kinds = %w(tag rev)
+        update.requirements.each do |requirement|
+          next unless requirement.source_string("type") == "git"
+
+          url = requirement.source_string("url")
+          pin = requirement.source_string("ref")
+          next unless url && pin
+
+          old_pin = previous_git_pin(update, requirement, url)
+          next unless old_pin && old_pin != pin
+
+          kinds.each do |kind|
+            sources["git+#{url}?#{kind}=#{old_pin}"] = "git+#{url}?#{kind}=#{pin}"
+          end
+        end
+        sources
+      end
+
+      sig do
+        params(update: Dependabot::Dependency, requirement: Dependabot::DependencyRequirement, url: String)
+          .returns(T.nilable(String))
+      end
+      def previous_git_pin(update, requirement, url)
+        previous = update.previous_requirements&.find do |old|
+          old.file == requirement.file && old.source_string("type") == "git" && old.source_string("url") == url
+        end
+        previous&.source_string("ref")
+      end
 
       # A grouped update can change both consumers and other locked versions
       # of the same crate. Track the requested transitions to distinguish
@@ -107,10 +196,17 @@ module Dependabot
         added.empty?
       end
 
+      # Git consumers keep the repository and ref as their source, but use
+      # the resolved revision as their version, just like the Cargo parser.
       sig { params(package: Package).returns([String, String, T.nilable(String)]) }
       def consumer_identity(package)
         name = T.cast(package.fetch("name"), String)
         source = T.cast(package["source"], T.nilable(String))
+        if source&.start_with?("git+")
+          repository, separator, revision = source.rpartition("#")
+          return [name, revision, repository] unless separator.empty?
+        end
+
         [name, T.cast(package.fetch("version"), String), source]
       end
 
