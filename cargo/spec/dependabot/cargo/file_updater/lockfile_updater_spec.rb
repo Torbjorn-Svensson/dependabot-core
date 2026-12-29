@@ -828,6 +828,21 @@ RSpec.describe Dependabot::Cargo::FileUpdater::LockfileUpdater do
             }]
           end
 
+          context "when Cargo escapes the new tag in the lockfile" do
+            let(:requirements) do
+              super().map { |req| req.merge(source: req[:source].merge(ref: "release/v2+build")) }
+            end
+
+            it "recognizes the encoded tag as the requested Git identity" do
+              allow(updater).to receive(:run_cargo_command) do
+                content = File.read("Cargo.lock")
+                File.write("Cargo.lock", content.sub(/\?tag=v1#\h+/, "?tag=release%2Fv2%2Bbuild##{dependency_version}"))
+              end
+
+              expect(updated_lockfile_content).to include("?tag=release%2Fv2%2Bbuild##{dependency_version}")
+            end
+          end
+
           context "when the new tag's line drifts while another ref keeps the old commit" do
             before do
               allow(updater).to receive(:run_cargo_command) do

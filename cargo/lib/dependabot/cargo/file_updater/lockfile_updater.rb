@@ -863,52 +863,39 @@ module Dependabot
 
         sig { params(lockfile_content: String).returns(T::Array[String]) }
         def git_source_shas(lockfile_content)
-          entries = T.let([], T::Array[String])
-          lockfile_content.scan(LOCKFILE_ENTRY_REGEX) do
-            entries << Regexp.last_match.to_s
+          identities = git_source_identities
+          Helpers.lockfile_packages(lockfile_content).filter_map do |package|
+            next unless T.cast(package.fetch("name"), String) == dependency.name
+
+            source = T.cast(package["source"], T.nilable(String))
+            next unless source&.start_with?("git+")
+
+            identity, _, sha = source.rpartition("#")
+            next if identities && !identities.include?(identity)
+
+            sha if sha.match?(/\A[0-9a-f]+\z/)
           end
-          entries.select! { |entry| entry.match?(/^name = "#{Regexp.escape(dependency.name)}"$/) }
-          entries.select! { |entry| entry.match?(/^source = "git\+/) }
-
-          scope_entries_to_git_identity(entries)
-            .filter_map { |entry| entry[/^source = "git\+[^"]*#([0-9a-f]+)"$/, 1] }
         end
 
-        # Fail closed: the current identity serializes deterministically into
-        # the lockfile source string, so entries that don't match it are other
-        # identities, never fallbacks. An empty result means the expected
-        # identity is absent and validation must fail.
-        sig { params(entries: T::Array[String]).returns(T::Array[String]) }
-        def scope_entries_to_git_identity(entries)
-          url = git_source_detail(:url)
-          return entries unless url
-
-          entries.select { |entry| entry.match?(git_identity_pattern(url)) }
-        end
-
-        # Anchors the URL and ref together at the start of the source value so
-        # a prefix-related repository URL cannot satisfy the match.
-        sig { params(url: String).returns(Regexp) }
-        def git_identity_pattern(url)
-          base = "^source = \"git\\+#{Regexp.escape(url)}"
-          branch = git_source_detail(:branch)
-          return /#{base}\?branch=#{Regexp.escape(branch)}#/ if branch
-
-          ref = git_source_detail(:ref)
-          return /#{base}\?(?:tag|rev)=#{Regexp.escape(ref)}#/ if ref
-
-          /#{base}#/
-        end
-
-        # The updated lockfile is serialized with the dependency's current git
-        # identity (a ref change updates the source string), so prefer the
-        # current requirement's git source as a whole and use the previous one
-        # only when no current git source exists.
-        sig { params(key: Symbol).returns(T.nilable(String)) }
-        def git_source_detail(key)
+        # Use the current Git source as a whole so a changed pin never inherits
+        # the previous requirement's branch or ref.
+        sig { returns(T.nilable(T::Array[String])) }
+        def git_source_identities
           requirement = dependency.requirements.find { |r| r.source_string("type") == "git" } ||
                         dependency.previous_requirements&.find { |r| r.source_string("type") == "git" }
-          requirement&.source_string(key.to_s)
+          return unless requirement
+
+          url = requirement.source_string("url")
+          return unless url
+
+          base = "git+#{url}"
+          branch = requirement.source_string("branch")
+          return ["#{base}?branch=#{branch}"] if branch
+
+          ref = requirement.source_string("ref")
+          return ["#{base}?tag=#{ref}", "#{base}?rev=#{ref}"] if ref
+
+          [base]
         end
 
         sig do

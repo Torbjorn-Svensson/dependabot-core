@@ -10,6 +10,24 @@ module Dependabot
     module Helpers
       extend T::Sig
 
+      # Cargo.lock v4 escapes Git refs, while older formats and manifests use
+      # literal refs. Decode only the query value, never the repository URL.
+      sig { params(content: String).returns(T::Array[T::Hash[String, T.anything]]) }
+      def self.lockfile_packages(content)
+        lockfile = TomlRB.parse(content)
+        packages = T.cast(lockfile.fetch("package", []), T::Array[T::Hash[String, T.anything]])
+        return packages if lockfile.fetch("version", 1) < 4
+
+        packages.each do |package|
+          source = T.cast(package["source"], T.nilable(String))
+          next unless source&.start_with?("git+")
+
+          package["source"] = source.sub(/\?(?:branch|tag|rev)=\K[^#]+(?=#)/) do |ref|
+            URI.decode_www_form_component(ref)
+          end
+        end
+      end
+
       # Strip per-registry `credential-provider` settings from .cargo/config.toml.
       #
       # Users may have entries like:
